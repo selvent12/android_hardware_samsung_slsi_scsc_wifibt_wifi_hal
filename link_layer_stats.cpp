@@ -171,6 +171,15 @@ wifi_error wifi_clear_link_stats(wifi_interface_handle iface,
 }
 
 
+/* Limits of the buffers below. The driver sends at most the channels of the 2.4 and 5 GHz
+ * bands (39 on the M21) for each radio. */
+#define LLS_MAX_PEERS 16
+#define LLS_MAX_CHANNELS 64
+#define LLS_MAX_RADIOS 2
+/* Size of struct slsi_lls_bssload_info and of struct slsi_lls_peer_info of the driver */
+#define DRIVER_BSSLOAD_LEN 8
+#define DRIVER_PEER_INFO_LEN (4 + 8 + 4 + DRIVER_BSSLOAD_LEN + 4)
+
 class GetLinkStatsCommand : public WifiCommand
 {
     wifi_stats_result_handler mHandler;
@@ -200,23 +209,28 @@ protected:
         }
         int id = reply.get_vendor_id();
         u8 *data = (u8 *)reply.get_vendor_data();
-        int num_radios = 0, i = 0;
-        num_radios = data[0];
+        int data_len = reply.get_vendor_data_len();
+        if (data == NULL || data_len < 1) {
+            ALOGE("Empty link layer stats");
+            return NL_SKIP;
+        }
+        u8 *end = data + data_len;
+        int num_radios = data[0], i = 0;
         data += sizeof(data[0]);
+        if (num_radios > LLS_MAX_RADIOS) {
+            ALOGE("Too many radios in link layer stats: %d", num_radios);
+            return NL_SKIP;
+        }
 
-        // assuming max peers is 16
-        wifi_iface_stat *iface_stat = (wifi_iface_stat *) malloc(sizeof(wifi_iface_stat) + sizeof(wifi_peer_info) * 16);
-        wifi_iface_stat *iface_stat2;
-        iface_stat2 = iface_stat;
+        wifi_iface_stat *iface_stat = (wifi_iface_stat *) calloc(1, sizeof(wifi_iface_stat) +
+                sizeof(wifi_peer_info) * LLS_MAX_PEERS);
         if (!iface_stat) {
             ALOGE("Memory alloc failed for iface_stat in response handler!!!");
             return NL_SKIP;
         }
 
-        // max channel is 39 (14 2.4GHz and 25 5GHz)
-        wifi_radio_stat *radio_stat = (wifi_radio_stat *) malloc((num_radios * sizeof(wifi_radio_stat)) + sizeof(wifi_channel_stat) * 39);
-        wifi_radio_stat *radio_stat2;
-        radio_stat2 = radio_stat;
+        wifi_radio_stat *radio_stat = (wifi_radio_stat *) calloc(1, num_radios *
+                (sizeof(wifi_radio_stat) + sizeof(wifi_channel_stat) * LLS_MAX_CHANNELS));
         if (!radio_stat) {
             ALOGE("Memory alloc failed for radio_stat in response handler!!!");
             free(iface_stat);
@@ -234,52 +248,81 @@ protected:
         int iface_data_len1;
         iface_data_len1 = (u8 *)&(iface_stat->peer_info) - (u8*)iface_stat;
 
+        wifi_radio_stat *radio_stat2 = radio_stat;
+        bool ok = false;
+
         //kernel is 64 bit. if userspace is 64 bit, typecastting buffer works else, make corrections
         if (sizeof(iface_stat->iface) == 8) {
-            memcpy(iface_stat2, data, iface_data_len1);
+            if (end - data < iface_data_len1)
+                goto out;
+            memcpy(iface_stat, data, iface_data_len1);
             data += iface_data_len1;
-
-            for (i = 0; i < iface_stat2->num_peers; i++) {
-                memcpy(&iface_stat2->peer_info[i].type, data, sizeof(wifi_peer_type));
-                data += sizeof(wifi_peer_type);
-                memcpy(iface_stat2->peer_info[i].peer_mac_address, data, (sizeof(u8) * 6));
-                data += (sizeof(u8) * 6) + 2; //for allignment skip 2 bytes
-                memcpy(&iface_stat2->peer_info[i].capabilities, data, sizeof(u32));
-                data += sizeof(u32);
-                memcpy(&iface_stat2->peer_info[i].num_rate, data, sizeof(u32));
-                data += sizeof(u32);
-            }
         } else {
             /* for 64 bit kernel ad 32 bit user space, there is 4 byte extra at the begining and another 4 byte pad after 80 bytes
              * so remove first 4 and 81-84 bytes from NL buffer.*/
+            if (end - data < (long)(4 + 80 + 4 + sizeof(wifi_iface_stat) - 80))
+                goto out;
             data += 4;
             memcpy(iface_stat, data, 80);
             data += 80 + 4; //for allignment skip 4 bytes
             memcpy(((u8 *)iface_stat) + 80, data, sizeof(wifi_iface_stat) - 80);
             data += sizeof(wifi_iface_stat) - 80;
-            for (i = 0; i < iface_stat->num_peers; i++) {
-                memcpy(&iface_stat->peer_info[i].type, data, sizeof(wifi_peer_type));
-                data += sizeof(wifi_peer_type);
-                memcpy(iface_stat->peer_info[i].peer_mac_address, data, (sizeof(u8) * 6));
-                data += (sizeof(u8) * 6) + 2; //for allignment skip 2 bytes
-                memcpy(&iface_stat->peer_info[i].capabilities, data, sizeof(u32));
-                data += sizeof(u32);
-                memcpy(&iface_stat->peer_info[i].num_rate, data, sizeof(u32));
-                data += sizeof(u32);
-            }
+        }
+
+        if (iface_stat->num_peers > LLS_MAX_PEERS) {
+            ALOGE("Too many peers in link layer stats: %u", iface_stat->num_peers);
+            goto out;
+        }
+        /* Each peer of the driver (struct slsi_lls_peer_info) has the type, the MAC address
+         * and 2 bytes of padding, the capabilities, the BSS load (8 bytes) and the number of
+         * rates. The driver sends no per rate statistics. */
+        for (i = 0; i < (int)iface_stat->num_peers; i++) {
+            if (end - data < DRIVER_PEER_INFO_LEN)
+                goto out;
+            wifi_peer_info *peer = &iface_stat->peer_info[i];
+            memcpy(&peer->type, data, sizeof(wifi_peer_type));
+            data += sizeof(wifi_peer_type);
+            memcpy(peer->peer_mac_address, data, (sizeof(u8) * 6));
+            data += (sizeof(u8) * 6) + 2; //for allignment skip 2 bytes
+            memcpy(&peer->capabilities, data, sizeof(u32));
+            data += sizeof(u32);
+            memcpy(&peer->bssload.sta_count, data, sizeof(u16));
+            memcpy(&peer->bssload.chan_util, data + sizeof(u16), sizeof(u16));
+            data += DRIVER_BSSLOAD_LEN;
+            u32 num_rate;
+            memcpy(&num_rate, data, sizeof(u32));
+            data += sizeof(u32);
+            if (num_rate != 0)
+                ALOGW("Ignoring %u rates of peer %d in link layer stats", num_rate, i);
+            peer->num_rate = 0;
         }
 
         for (i = 0; i < num_radios; i++) {
+            if (end - data < radio_data_len1 + radio_data_len2)
+                goto out;
             memcpy(radio_stat2, data, radio_data_len1);
             data += radio_data_len1;
             memcpy(&radio_stat2->rx_time, data, radio_data_len2);
             data += radio_data_len2;
+            if (radio_stat2->num_channels > LLS_MAX_CHANNELS ||
+                    (u32)(end - data) < sizeof(wifi_channel_stat) * radio_stat2->num_channels) {
+                ALOGE("Bad number of channels in link layer stats: %u", radio_stat2->num_channels);
+                goto out;
+            }
             memcpy(radio_stat2->channels, data, sizeof(wifi_channel_stat)* radio_stat2->num_channels);
             radio_stat2->num_tx_levels = 0;
             radio_stat2->tx_time_per_levels = NULL;
             data += sizeof(wifi_channel_stat)* radio_stat2->num_channels;
             radio_stat2=(wifi_radio_stat *) ((u8 *)radio_stat2+ sizeof(wifi_radio_stat) +
                         (sizeof(wifi_channel_stat) * radio_stat2->num_channels ));
+        }
+        ok = true;
+out:
+        if (!ok) {
+            ALOGE("Bad link layer stats from the driver (%d bytes)", data_len);
+            free(iface_stat);
+            free(radio_stat);
+            return NL_SKIP;
         }
         iface_stat->iface = iface;
         (*mHandler.on_link_stats_results)(id, iface_stat, num_radios, radio_stat);
